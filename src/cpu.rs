@@ -1,6 +1,14 @@
 const ZF: u16 = 1 << 6;
 const SF: u16 = 1 << 7;
 
+fn split_u16(value: u16) -> (u8, u8) {
+    ((value & 0x00FF) as u8, (value >> 8) as u8)
+}
+
+fn collect_u16(bytes: (u8, u8)) -> u16 {
+    (bytes.1 as u16) << 8 | (bytes.0 as u16)
+}
+
 #[derive(Debug, Clone)]
 struct CPU {
     // common
@@ -107,6 +115,14 @@ impl CPU {
 
                     self.update_flags_u16(value);
                 }
+            },
+            // add ax, imm16
+            0x05 => {
+                let fetched = self.fetch_u16();
+                let value = self.ax.wrapping_add(fetched);
+
+                self.ax = value;
+                self.update_flags_u16(value);
             },                                     
             // sub
             0x2B => {
@@ -169,6 +185,16 @@ impl CPU {
                     }
                 }
             },
+            // ret
+            0xC3 => {
+                self.ip = self.stack_pop();
+            },
+            // call rel16
+            0xE8 => {
+                let offset = self.fetch_u16() as i16;
+                self.stack_push(self.ip);
+                self.ip = self.ip.wrapping_add_signed(offset);
+            },
             op @ _ => {
                 println!("Unknown opcode: 0x{:02X} at IP: 0x{:04X}", op, self.ip - 1);
                 unreachable!()
@@ -215,16 +241,9 @@ impl CPU {
     }
 }
 
-fn split_u16(value: u16) -> (u8, u8) {
-    ((value & 0x00FF) as u8, (value >> 8) as u8)
-}
-
-fn collect_u16(bytes: (u8, u8)) -> u16 {
-    (bytes.1 as u16) << 8 | (bytes.0 as u16)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, thread, time::Duration};
     use crate::{cpu::CPU, cpu::collect_u16, cpu::split_u16};
 
     #[test]
@@ -260,5 +279,33 @@ mod tests {
 
         assert_eq!(cpu.ax, 0x5678);
         assert_eq!(cpu.bx, 0x1234);
+    }
+
+    #[test]
+    pub fn test_call_ret() {
+        let (tx, rx) = mpsc::channel();
+
+        thread::spawn(move || {
+            let mut cpu = CPU::new();
+            cpu.sp = 0x7FFE;
+            cpu.load_program(&[
+                0xB8, 0x00, 0x00,  // MOV AX, 0
+                0xE8, 0x02, 0x00,  // CALL → 0x08
+                0xEB, 0xFE,        // JMP -2 (ловушка)
+                0x05, 0x05, 0x00,  // ADD AX, 5
+                0xC3,              // RET
+            ]);
+
+            for _ in 0..4 {
+                cpu.execute();
+            }
+
+            assert_eq!(cpu.ax, 5);
+            tx.send(()).ok();
+        });
+
+        if rx.recv_timeout(Duration::from_secs(1)).is_err() {
+            panic!("Timeout — возможно попали в ловушку JMP!");
+        }
     }
 }
