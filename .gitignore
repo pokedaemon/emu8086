@@ -1,1 +1,4 @@
 /target
+
+# If i forget delete com files
+*.com

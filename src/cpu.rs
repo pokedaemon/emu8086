@@ -42,7 +42,7 @@ impl CPU<Stdout> {
             bx: 0,
             cx: 0,
             dx: 0,
-            sp: 0,
+            sp: 0x7FFE,
             bp: 0,
             si: 0,
             di: 0,
@@ -66,7 +66,7 @@ where
             bx: 0,
             cx: 0,
             dx: 0,
-            sp: 0,
+            sp: 0x7FFE,
             bp: 0,
             si: 0,
             di: 0,
@@ -252,6 +252,16 @@ where
                         _ => unimplemented!("Only syscall 0x09 and 0x4c implemented!")
                     }
                 }
+            },
+            // mov ax, [imm16]
+            0xA1 => {
+                let address = self.fetch_u16();
+                self.ax = self.mem_read_u16(address as u32);
+            },
+            // mov [imm16], ax
+            0xA3 => {
+                let address = self.fetch_u16();
+                self.mem_write_u16(address as u32, self.ax);
             },
             op @ _ => {
                 println!("Unknown opcode: 0x{:02X} at IP: 0x{:04X}", op, self.ip - 1);
