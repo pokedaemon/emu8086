@@ -1,3 +1,5 @@
+use std::{io::{self, Read, Stdout, Write}};
+
 const ZF: u16 = 1 << 6;
 const SF: u16 = 1 << 7;
 
@@ -9,8 +11,7 @@ fn collect_u16(bytes: (u8, u8)) -> u16 {
     (bytes.1 as u16) << 8 | (bytes.0 as u16)
 }
 
-#[derive(Debug, Clone)]
-struct CPU {
+pub struct CPU<T> {
     // common
     ax: u16,
     bx: u16,
@@ -27,10 +28,14 @@ struct CPU {
     ip: u16,
     flags: u16,
 
-    memory: Vec<u8>
+    memory: Vec<u8>,
+
+    halted: bool,
+
+    stream: T,
 }
 
-impl CPU {
+impl CPU<Stdout> {
     pub fn new() -> Self {
         CPU {
             ax: 0,
@@ -44,6 +49,33 @@ impl CPU {
             ip: 0,
             flags: 0,
             memory: vec![0u8; 1024 * 1024], // 1MB of memory
+            halted: false,
+
+            stream: io::stdout(),
+        }
+    }
+}
+
+impl<W> CPU<W>
+where 
+    W: Write
+{
+    pub fn with_stream(stream: W) -> Self {
+        CPU {
+            ax: 0,
+            bx: 0,
+            cx: 0,
+            dx: 0,
+            sp: 0,
+            bp: 0,
+            si: 0,
+            di: 0,
+            ip: 0,
+            flags: 0,
+            memory: vec![0u8; 1024 * 1024], // 1MB of memory
+            halted: false,
+
+            stream: stream,
         }
     }
 
@@ -90,7 +122,7 @@ impl CPU {
         (hi as u16) << 8 | (lo as u16)
     }
 
-    pub fn execute(&mut self) {
+    fn execute(&mut self) {
         match self.fetch() {
             // mov
             op @ 0xB8..=0xBF => {                       
@@ -195,6 +227,32 @@ impl CPU {
                 self.stack_push(self.ip);
                 self.ip = self.ip.wrapping_add_signed(offset);
             },
+            // int
+            0xCD => {
+                let code = self.fetch();
+                if code == 0x21 {
+                    let ah = (self.ax >> 8) as u8;
+
+                    match ah {
+                        // print in stream
+                        0x09 => {
+                            let mut addr = self.dx;
+                            while let symbol = self.mem_read(addr as u32) && symbol != b'$' {
+                                if let Err(e ) = self.stream.write_all(&[symbol]) {
+                                    panic!("Write error! {e}")
+                                }
+                                addr += 1;
+                            }
+                        },
+                        // halt
+                        0x4C => {
+                            self.halted = true;
+                            self.ip = 0x00;
+                        },
+                        _ => unimplemented!("Only syscall 0x09 and 0x4c implemented!")
+                    }
+                }
+            },
             op @ _ => {
                 println!("Unknown opcode: 0x{:02X} at IP: 0x{:04X}", op, self.ip - 1);
                 unreachable!()
@@ -239,11 +297,26 @@ impl CPU {
         self.sp += 2;
         value
     }
+
+    pub fn run(&mut self) {
+        while !self.halted {
+            self.execute();
+        }
+    }
+}
+
+impl<R> CPU<R>
+where
+    R: Read + Write 
+{
+    pub fn into_stream(self) -> R {
+        self.stream
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, thread, time::Duration};
+    use std::{io::{BufWriter, Cursor, Read}, sync::mpsc, thread, time::Duration};
     use crate::{cpu::CPU, cpu::collect_u16, cpu::split_u16};
 
     #[test]
@@ -291,7 +364,7 @@ mod tests {
             cpu.load_program(&[
                 0xB8, 0x00, 0x00,  // MOV AX, 0
                 0xE8, 0x02, 0x00,  // CALL → 0x08
-                0xEB, 0xFE,        // JMP -2 (ловушка)
+                0xEB, 0xFE,        // JMP -2 (trap)
                 0x05, 0x05, 0x00,  // ADD AX, 5
                 0xC3,              // RET
             ]);
@@ -305,7 +378,30 @@ mod tests {
         });
 
         if rx.recv_timeout(Duration::from_secs(1)).is_err() {
-            panic!("Timeout — возможно попали в ловушку JMP!");
+            panic!("Timeout. Probably endless loop");
         }
+    }
+
+    #[test]
+    pub fn test_interrupt_on_exit_and_print() {
+        let buffer = Cursor::new(Vec::new());
+        let mut cpu = CPU::with_stream(buffer);
+        
+        cpu.sp = 0x7FFE;
+        cpu.load_program(&[
+            0xB8, 0x00, 0x09,  // 0x00: MOV AX, 0x0009  (AH=0x09)
+            0xBA, 0x0D, 0x00,  // 0x03: MOV DX, 0x0007  (addr of string)
+            0xCD, 0x21,        // 0x06: INT 21h
+            0xB8, 0x00, 0x4C,
+            0xCD, 0x21,
+            b'H', b'i', b'!', b'\r', b'\n', b'$',  // 0x08
+        ]);
+
+        cpu.run();
+
+        let buffer = cpu.into_stream();
+        let res = buffer.into_inner();
+
+        assert_eq!(res, b"Hi!\r\n");
     }
 }
